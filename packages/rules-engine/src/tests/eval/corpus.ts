@@ -173,6 +173,18 @@ export const evalCorpus: EvalCase[] = [
     id: 'trap-long-number-not-phone',
     text: 'Expediente 0145678901234 y partida 123456789.',
   },
+  {
+    id: 'trap-institutional-heading-propiedad',
+    text: 'INSTITUTO NACIONAL DE DEFENSA DE LA COMPETENCIA Y DE LA PROTECCION DE LA PROPIEDAD INTELECTUAL',
+  },
+  {
+    id: 'trap-tribunal-heading',
+    text: 'TRIBUNAL DE DEFENSA DE LA COMPETENCIA Y DE LA PROPIEDAD INTELECTUAL. Sala Especializada en Proteccion al Consumidor.',
+  },
+  {
+    id: 'trap-legal-citations',
+    text: 'El articulo 370 del Codigo Procesal Civil y el Decreto Supremo 004-2019-JUS, Ley del Procedimiento Administrativo General, aplican al ordenamiento juridico.',
+  },
   // --- Contextual sensitive data -------------------------------------------------------
   {
     id: 'diagnosis-condition',

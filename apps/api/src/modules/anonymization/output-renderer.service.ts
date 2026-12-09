@@ -235,7 +235,7 @@ function drawTextSlice(
     color: rgb(0.07, 0.09, 0.13),
     font: input.font,
     size: fontSize,
-    x: xForOffset(input.span, start),
+    x: xForOffset(input, start),
     y: input.span.y,
   });
 }
@@ -252,21 +252,39 @@ function drawRedactionSlice(
   input.page.drawRectangle({
     color: rgb(0, 0, 0),
     height: input.span.height,
-    width: Math.max(4, xForOffset(input.span, end) - xForOffset(input.span, start)),
-    x: xForOffset(input.span, start),
+    width: Math.max(4, xForOffset(input, end) - xForOffset(input, start)),
+    x: xForOffset(input, start),
     y: input.span.y,
   });
 }
 
-function xForOffset(
-  span: {
-    text: string;
-    width: number;
-    x: number;
-  },
-  offset: number,
-): number {
-  return span.x + span.width * (offset / Math.max(1, span.text.length));
+/**
+ * Horizontal position of a character offset inside a text span. Characters are not equally
+ * wide, so the offset is converted through real glyph widths (scaled to the span's measured
+ * width) instead of assuming a fixed width per character, which drifted on long lines.
+ */
+function xForOffset(input: Parameters<typeof drawSanitizedSpan>[0], offset: number): number {
+  const { font, span } = input;
+  const fontSize = Math.max(7, Math.min(12, span.height));
+  const total = glyphWidth(font, span.text, fontSize);
+
+  if (total <= 0) {
+    return span.x + span.width * (offset / Math.max(1, span.text.length));
+  }
+
+  return span.x + span.width * (glyphWidth(font, span.text.slice(0, offset), fontSize) / total);
+}
+
+function glyphWidth(font: PDFFont, text: string, fontSize: number): number {
+  let width = 0;
+
+  for (const character of text) {
+    const safe = toPdfSafeText(character);
+
+    width += safe.length > 0 ? font.widthOfTextAtSize(safe, fontSize) : 0;
+  }
+
+  return width;
 }
 
 function overlaps(
