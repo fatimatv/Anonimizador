@@ -1,11 +1,12 @@
 import { pathToFileURL } from 'node:url';
+import type { RetentionCycleResult } from './modules/deletion/deletion.service.js';
 import { closeRuntimeServices, createRuntimeServices } from './runtime/services.js';
 
-export async function runRetentionCleanup(): Promise<number> {
+export async function runRetentionCleanup(): Promise<RetentionCycleResult> {
   const { deletionService } = await createRuntimeServices({});
 
   try {
-    return await deletionService.deleteExpiredJobs();
+    return await deletionService.runRetentionCycle();
   } finally {
     await closeRuntimeServices();
   }
@@ -17,8 +18,8 @@ const isMainModule = process.argv[1]
 
 if (isMainModule) {
   runRetentionCleanup()
-    .then((deletedJobs) => {
-      console.warn('retention_cleanup_completed', { deletedJobs });
+    .then((result) => {
+      console.warn('retention_cleanup_completed', result);
     })
     .catch((error: unknown) => {
       const errorName = error instanceof Error ? error.name : 'UnknownError';

@@ -9,6 +9,7 @@ import { DeletionService } from '../modules/deletion/deletion.service.js';
 import { InMemoryJobRepository, type JobRepository } from '../modules/documents/job.repository.js';
 import { PrismaJobRepository } from '../modules/documents/prisma-job.repository.js';
 import { DetectionService } from '../modules/detection/detection.service.js';
+import { EphemeralProcessingService } from '../modules/processing/ephemeral.service.js';
 import { ProcessingService } from '../modules/processing/processing.service.js';
 import { TextExtractionService } from '../modules/processing/text-extraction.service.js';
 import {
@@ -25,6 +26,7 @@ import {
 export interface RuntimeServices {
   auditService: AuditService;
   deletionService: DeletionService;
+  ephemeralProcessingService: EphemeralProcessingService;
   jobRepository: JobRepository;
   processingService: ProcessingService;
   storageService: StorageService;
@@ -60,18 +62,27 @@ export async function createRuntimeServices(options: {
     jobRepository,
     storageService,
   });
+  const anonymizationService = new AnonymizationService();
+  const detectionService = new DetectionService();
+  const textExtractionService = new TextExtractionService();
   const processingService = new ProcessingService({
     auditService,
-    anonymizationService: new AnonymizationService(),
-    detectionService: new DetectionService(),
+    anonymizationService,
+    detectionService,
     jobRepository,
     storageService,
-    textExtractionService: new TextExtractionService(),
+    textExtractionService,
+  });
+  const ephemeralProcessingService = new EphemeralProcessingService({
+    anonymizationService,
+    detectionService,
+    textExtractionService,
   });
 
   return {
     auditService,
     deletionService,
+    ephemeralProcessingService,
     jobRepository,
     processingService,
     storageService,

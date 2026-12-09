@@ -236,8 +236,8 @@ describe('upload module', () => {
     });
     expect(serializedBody).not.toContain('reporte.txt');
     expect(serializedBody).not.toContain('tmp-storage');
-    expect(documents[0]?.originalStorageKey).toContain('/original/');
-    expect(documents[0]?.originalStorageKey).not.toContain('reporte');
+    // Text originals are deleted as soon as the anonymized text exists.
+    expect(documents[0]?.originalStorageKey).toBe('');
     expect(documents[0]?.validationSummary.extraction).toEqual({
       extractedTextHash: expect.stringMatching(/^sha256:/u),
       extractedTextLength: originalText.length,
@@ -350,7 +350,9 @@ describe('upload module', () => {
     expect(storedDetections).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          rawValueHash: expect.stringMatching(/^sha256:/u),
+          // Hashes are always keyed: unkeyed SHA-256 of a DNI is trivially reversible.
+          contextWindowHash: null,
+          rawValueHash: expect.stringMatching(/^hmac-sha256:/u),
         }),
       ]),
     );

@@ -433,13 +433,37 @@ describe('local detectors', () => {
     );
 
     expect(result.summary.riskLevel).toBe('critical');
+    // The word "diagnostico" is not sensitive; the condition it introduces ("cancer") is.
     expect(result.detections.map((detection) => detection.entityType)).toEqual([
-      'health_data',
       'health_data',
       'health_data',
       'biometric_data',
       'minor_data',
     ]);
+  });
+
+  it('redacts the condition after a diagnosis, not just the keyword', () => {
+    const text = 'Paciente con diagnostico de diabetes tipo 2 desde 2019.';
+    const result = detectSensitiveEntities(text);
+    const redacted = result.detections.map((detection) =>
+      text.slice(detection.startOffset, detection.endOffset),
+    );
+
+    expect(redacted).toContain('diabetes tipo 2');
+  });
+
+  it('does not treat harmless legal wording as data of minors', () => {
+    const result = detectSensitiveEntities(
+      'Proceso de menor cuantia, pena menor a diez anos y el valor menor que el pactado.',
+    );
+
+    expect(result.detections).toEqual([]);
+  });
+
+  it('detects "el menor" as a minor reference', () => {
+    const result = detectSensitiveEntities('Se escucho al menor en camara Gesell.');
+
+    expect(result.detections.map((detection) => detection.entityType)).toEqual(['minor_data']);
   });
 
   it('resolves overlaps by keeping the more protective detection', () => {

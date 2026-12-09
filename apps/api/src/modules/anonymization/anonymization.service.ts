@@ -1,5 +1,6 @@
 import {
   anonymizeText,
+  type AnonymizationConfig,
   type AnonymizationOptions,
   type AnonymizationResult,
   type DetectionResult,
@@ -8,10 +9,21 @@ import {
 export class AnonymizationService {
   constructor(private readonly options: AnonymizationOptions = resolveAnonymizationOptions()) {}
 
-  anonymize(input: { detections: readonly DetectionResult[]; text: string }): AnonymizationResult {
+  anonymize(input: {
+    config?: AnonymizationConfig | null;
+    pseudonymScheme?: 'sequential' | 'stable';
+    detections: readonly DetectionResult[];
+    text: string;
+  }): AnonymizationResult {
+    const { config, pseudonymScheme, ...rest } = input;
+
     return anonymizeText({
-      ...input,
-      options: this.options,
+      ...rest,
+      options: {
+        ...this.options,
+        ...(config ? { maskingPolicy: config.maskingPolicy } : {}),
+        ...(pseudonymScheme ? { pseudonymScheme } : {}),
+      },
     });
   }
 }

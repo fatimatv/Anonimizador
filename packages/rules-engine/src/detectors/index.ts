@@ -1,4 +1,5 @@
 import { createHash, createHmac } from 'node:crypto';
+import { ENTITY_TYPES as ALL_ENTITY_TYPES } from '../config/index.js';
 import type {
   DetectionResult,
   EntityCategory,
@@ -19,6 +20,8 @@ interface DetectorRule {
 }
 
 export interface DetectionSummary {
+  /** Entity types that were NOT analyzed because the user turned them off. */
+  disabledEntityTypes?: EntityType[];
   entityCounts: Partial<Record<EntityType, number>>;
   riskLevel: RiskLevel;
   totalEntities: number;
@@ -30,15 +33,32 @@ export interface DetectionEngineResult {
 }
 
 export interface DetectionEngineOptions {
+  /**
+   * Entity types to detect. Omit to detect every type. Disabled types are never evaluated,
+   * so no hash or preview is computed for them and they cannot win overlap resolution.
+   */
+  enabledEntityTypes?: readonly EntityType[];
   hashSecret?: string;
+  /** Overrides the default replacement strategy of a rule for the given entity types. */
+  replacementOverrides?: Partial<Record<EntityType, ReplacementType>>;
+}
+
+function isEntityEnabled(entityType: EntityType, options: DetectionEngineOptions): boolean {
+  return !options.enabledEntityTypes || options.enabledEntityTypes.includes(entityType);
+}
+
+function effectiveReplacement(
+  entityType: EntityType,
+  defaultReplacement: ReplacementType,
+  options: DetectionEngineOptions,
+): ReplacementType {
+  return options.replacementOverrides?.[entityType] ?? defaultReplacement;
 }
 
 export const RULES_ENGINE_VERSION = 'local-rules-v1';
 
 const dictionaryRules: DetectorRule[] = [
   dictionaryRule('health_data', 'sensitive_data', 'redact', 'health-data-dictionary', [
-    'diagnostico',
-    'diagnóstico',
     'historia clinica',
     'historia clínica',
     'vih',
@@ -46,15 +66,11 @@ const dictionaryRules: DetectorRule[] = [
     'cáncer',
     'tratamiento medico',
     'tratamiento médico',
-    'enfermedad',
     'discapacidad',
     'salud mental',
-    'medicacion',
-    'medicación',
   ]),
   dictionaryRule('biometric_data', 'sensitive_data', 'redact', 'biometric-data-dictionary', [
     'huella dactilar',
-    'iris',
     'biometrico',
     'biométrico',
     'reconocimiento facial',
@@ -64,9 +80,42 @@ const dictionaryRules: DetectorRule[] = [
     'niño',
     'niña',
     'adolescente',
-    'menor',
     'infante',
   ]),
+];
+
+// Context rules replace the former bare keywords ("diagnostico", "enfermedad", "menor", "iris"),
+// which flagged harmless text ("menor cuantia") and left the real data ("diabetes") visible.
+const contextualSensitiveRules: DetectorRule[] = [
+  {
+    category: 'sensitive_data',
+    confidence: 0.8,
+    entityType: 'health_data',
+    pattern:
+      /\b(?:diagn[oó]stico\s+(?:de|:)|diagnosticad[oa]\s+(?:con|de)|padece(?:\s+de)?|sufre(?:\s+de)?|enfermedad\s+de|tratamiento\s+(?:de|contra|por))\s+([^\n.;,]{3,60}?)(?=\s*(?:[.;,\n]|$)|\s(?:y|e|desde|que|con|segun|según)\s)/giu,
+    replacementType: 'redact',
+    ruleId: 'health-diagnosis-context-v1',
+    transformMatch: (match) => match[1]?.trim() ?? match[0],
+  },
+  {
+    category: 'sensitive_data',
+    confidence: 0.76,
+    entityType: 'minor_data',
+    pattern:
+      /\b(?:el|la|un|una|del|al)\s+(menor)\b(?!\s+(?:cuant[ií]a|jerarqu[ií]a|a\b|que\b|o\s+igual|de\s+(?:los|las|lo|la)\b|valor|precio|plazo|entre))/giu,
+    replacementType: 'redact',
+    ruleId: 'minor-article-context-v1',
+    transformMatch: (match) => match[1] ?? match[0],
+  },
+  {
+    category: 'sensitive_data',
+    confidence: 0.8,
+    entityType: 'biometric_data',
+    pattern: /\b(?:escaneo|lectura|reconocimiento|patr[oó]n)\s+(?:de|del)\s+(iris)\b/giu,
+    replacementType: 'redact',
+    ruleId: 'biometric-iris-context-v1',
+    transformMatch: (match) => match[1] ?? match[0],
+  },
 ];
 
 const regexRules: DetectorRule[] = [
@@ -145,11 +194,22 @@ const regexRules: DetectorRule[] = [
     ruleId: 'peru-mobile-phone-regex-v1',
   },
   {
+    // Landlines without a label: Lima is 01 + 7 digits, provinces 0XX + 6 digits.
+    category: 'identifier',
+    confidence: 0.8,
+    entityType: 'phone',
+    pattern:
+      /(?<![\d.,/-])(?:\(?01\)?[\s-]?\d{3}[\s-]?\d{4}|\(?0[2-8]\d\)?[\s-]?\d{3}[\s-]?\d{3})(?![\d.,/-]?\d)/gu,
+    replacementType: 'mask',
+    ruleId: 'peru-landline-phone-regex-v1',
+    validate: (_value, match, text) => !isPublicInstitutionalContactMatch(match, text),
+  },
+  {
     category: 'identifier',
     confidence: 0.84,
     entityType: 'phone',
     pattern:
-      /\b(?:tel[eé]fono|telefono|telf\.?|tel\.?|celular|m[oó]vil|movil|fax)[:.\s-]*(\+?(?:\d[\s().-]?){5,12}\d)\b/giu,
+      /\b(?:tel[eé]fono|telefono|telf\.?|tel\.?|celular|m[oó]vil|movil|fax)[:.\s-]*(\+?\(?(?:\d[\s().-]{0,2}){5,12}\d)\b/giu,
     replacementType: 'mask',
     ruleId: 'phone-context-regex-v1',
     transformMatch: (match) => match[1]?.trim() ?? match[0],
@@ -238,7 +298,7 @@ const regexRules: DetectorRule[] = [
       /\b(?:agraviado|agraviada|apoderado|apoderada|administrado|administrada|consumidor|consumidora|denunciante|denunciado|denunciada|demandante|demandado|demandada|imputado|imputada|investigado|investigada|quejoso|quejosa|reclamante|solicitante|titular|representante|testigo)[:\s.-]+([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:[ \t]+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,5})\b/giu,
     replacementType: 'redact',
     ruleId: 'legal-person-name-context-v1',
-    transformMatch: (match) => match[1] ?? match[0],
+    transformMatch: (match) => trimNameTail(match[1] ?? match[0]),
     validate: (value, match, text) =>
       isLikelyPersonName(value) &&
       !isNonPersonalCoverFieldMatch(match, text) &&
@@ -253,7 +313,7 @@ const regexRules: DetectorRule[] = [
       /\b(?:sr\.?|sra\.?|señor|señora|nombre|nombres|apellidos?)[:\s]+([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:[ \t]+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,4})\b/giu,
     replacementType: 'redact',
     ruleId: 'person-name-context-v1',
-    transformMatch: (match) => match[1] ?? match[0],
+    transformMatch: (match) => trimNameTail(match[1] ?? match[0]),
     validate: isLikelyPersonName,
   },
   {
@@ -273,16 +333,32 @@ export function detectSensitiveEntities(
   text: string,
   options: DetectionEngineOptions = {},
 ): DetectionEngineResult {
-  const detections = resolveOverlaps([
+  const firstPass = resolveOverlaps([
     ...runRules(text, regexRules, options),
     ...runRules(text, dictionaryRules, options),
+    ...runRules(text, contextualSensitiveRules, options),
     ...detectLegalNamedEntities(text, options),
     ...detectStandalonePersonNames(text, options),
   ]);
+  const detections = resolveOverlaps([
+    ...firstPass,
+    ...detectNameCoreferences(text, firstPass, options),
+  ]);
+
+  const summary = summarizeDetections(detections);
+  const enabled = options.enabledEntityTypes;
+
+  if (enabled) {
+    const disabled = ALL_ENTITY_TYPES.filter((entityType) => !enabled.includes(entityType));
+
+    if (disabled.length > 0) {
+      summary.disabledEntityTypes = disabled;
+    }
+  }
 
   return {
     detections,
-    summary: summarizeDetections(detections),
+    summary,
   };
 }
 
@@ -308,6 +384,11 @@ function runRules(
   const detections: DetectionResult[] = [];
 
   for (const rule of rules) {
+    if (!isEntityEnabled(rule.entityType, options)) {
+      continue;
+    }
+
+    const replacementType = effectiveReplacement(rule.entityType, rule.replacementType, options);
     const pattern = cloneGlobalRegex(rule.pattern);
     let match: RegExpExecArray | null;
 
@@ -330,9 +411,12 @@ function runRules(
         contextWindowHash: hashValue(contextWindow, options.hashSecret),
         endOffset: offsets.endOffset,
         entityType: rule.entityType,
-        previewMasked: maskPreview(rawValue, rule.replacementType, rule.entityType),
-        rawValueHash: hashValue(rawValue, options.hashSecret),
-        replacementType: rule.replacementType,
+        previewMasked: maskPreview(rawValue, replacementType, rule.entityType),
+        rawValueHash: hashValue(
+          rule.entityType === 'person_name' ? canonicalNameForHash(rawValue) : rawValue,
+          options.hashSecret,
+        ),
+        replacementType,
         ruleId: rule.ruleId,
         startOffset: offsets.startOffset,
       });
@@ -347,6 +431,12 @@ function detectLegalNamedEntities(
   options: DetectionEngineOptions,
 ): DetectionResult[] {
   const detections: DetectionResult[] = [];
+
+  if (!isEntityEnabled('person_name', options)) {
+    return detections;
+  }
+
+  const nameReplacement = effectiveReplacement('person_name', 'redact', options);
   const partyLinePattern =
     /^(?:\s*)(?:agraviado|agraviada|denunciante|denunciado|denunciada|demandante|demandado|demandada|imputado|imputada|quejoso|quejosa|representante|testigo)\s*[:.-]\s*([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑ' -]{5,80})$/gimu;
   let match: RegExpExecArray | null;
@@ -367,9 +457,9 @@ function detectLegalNamedEntities(
       contextWindowHash: hashValue(contextWindow, options.hashSecret),
       endOffset: offsets.endOffset,
       entityType: 'person_name',
-      previewMasked: '[PERSON_NAME REDACTADO]',
-      rawValueHash: hashValue(rawValue, options.hashSecret),
-      replacementType: 'redact',
+      previewMasked: maskPreview(rawValue, nameReplacement, 'person_name'),
+      rawValueHash: hashValue(canonicalNameForHash(rawValue), options.hashSecret),
+      replacementType: nameReplacement,
       ruleId: 'legal-party-line-ner-v1',
       startOffset: offsets.startOffset,
     });
@@ -394,9 +484,9 @@ function detectLegalNamedEntities(
       contextWindowHash: hashValue(contextWindow, options.hashSecret),
       endOffset: offsets.endOffset,
       entityType: 'person_name',
-      previewMasked: '[PERSON_NAME REDACTADO]',
-      rawValueHash: hashValue(rawValue, options.hashSecret),
-      replacementType: 'redact',
+      previewMasked: maskPreview(rawValue, nameReplacement, 'person_name'),
+      rawValueHash: hashValue(canonicalNameForHash(rawValue), options.hashSecret),
+      replacementType: nameReplacement,
       ruleId: 'legal-judicial-signature-name-v1',
       startOffset: offsets.startOffset,
     });
@@ -421,9 +511,9 @@ function detectLegalNamedEntities(
       contextWindowHash: hashValue(contextWindow, options.hashSecret),
       endOffset: offsets.endOffset,
       entityType: 'person_name',
-      previewMasked: '[PERSON_NAME REDACTADO]',
-      rawValueHash: hashValue(rawValue, options.hashSecret),
-      replacementType: 'redact',
+      previewMasked: maskPreview(rawValue, nameReplacement, 'person_name'),
+      rawValueHash: hashValue(canonicalNameForHash(rawValue), options.hashSecret),
+      replacementType: nameReplacement,
       ruleId: 'attribution-title-name-v1',
       startOffset: offsets.startOffset,
     });
@@ -432,18 +522,231 @@ function detectLegalNamedEntities(
   return detections;
 }
 
+const HONORIFIC_BEFORE_SURNAME =
+  /(?:sr\.?|sra\.?|srta\.?|se[ñn]or(?:a|ita)?|don|do[ñn]a|dr\.?|dra\.?|doctor(?:a)?|abogad[oa]|testigo|ciudadan[oa]|investigad[oa]|denunciad[oa]|demandad[oa]|agraviad[oa])\s+$/iu;
+
+const FOLD_FROM = 'áàäâéèëêíìïîóòöôúùüûñÁÀÄÂÉÈËÊÍÌÏÎÓÒÖÔÚÙÜÛÑ';
+const FOLD_TO = 'aaaaeeeeiiiioooouuuunAAAAEEEEIIIIOOOOUUUUN';
+
+/** Lowercase and strip accents while keeping every character at the same offset. */
+const NAME_TAIL_LABELS = new Set([
+  'dni',
+  'ruc',
+  'ce',
+  'pasaporte',
+  'identificado',
+  'identificada',
+  'domiciliado',
+  'domiciliada',
+  'con',
+  'y',
+  'e',
+  'de',
+  'del',
+]);
+
+/** "Maria Torres DNI" is a name followed by a document label, not a four-word name. */
+function trimNameTail(value: string): string {
+  let trimmed = value.trimEnd();
+
+  for (;;) {
+    const lastSpace = Math.max(trimmed.lastIndexOf(' '), trimmed.lastIndexOf('\t'));
+
+    if (lastSpace === -1) {
+      return trimmed;
+    }
+
+    const lastToken = trimmed.slice(lastSpace + 1);
+
+    if (!NAME_TAIL_LABELS.has(foldForMatching(lastToken))) {
+      return trimmed;
+    }
+
+    trimmed = trimmed.slice(0, lastSpace).trimEnd();
+  }
+}
+
+/** Same person, same hash: ignore case, accents and spacing. */
+function canonicalNameForHash(value: string): string {
+  return foldForMatching(value)
+    .replace(/[\s,]+/gu, ' ')
+    .trim();
+}
+
+function foldForMatching(value: string): string {
+  let folded = '';
+
+  for (const character of value) {
+    const index = FOLD_FROM.indexOf(character);
+
+    folded += index === -1 ? character.toLowerCase() : FOLD_TO[index]!.toLowerCase();
+  }
+
+  return folded;
+}
+
+/**
+ * Once a full name is known, the same person is usually mentioned again in shorter forms:
+ * "Maria Elena" or "Torres Vega" (any run of 2+ consecutive name tokens) and "el senor
+ * Castillo" (a single surname introduced by an honorific). Searching for those forms closes
+ * the most common recall gap of context-only name detection.
+ */
+function detectNameCoreferences(
+  text: string,
+  known: readonly DetectionResult[],
+  options: DetectionEngineOptions,
+): DetectionResult[] {
+  if (!isEntityEnabled('person_name', options)) {
+    return [];
+  }
+
+  const names = known.filter((detection) => detection.entityType === 'person_name');
+
+  if (names.length === 0) {
+    return [];
+  }
+
+  const foldedText = foldForMatching(text);
+  const nameReplacement = effectiveReplacement('person_name', 'redact', options);
+  const found: DetectionResult[] = [];
+  const claimed = new Set<string>();
+
+  for (const name of names) {
+    const tokens = foldForMatching(text.slice(name.startOffset, name.endOffset))
+      .split(/[\s,]+/u)
+      .filter((token) => token.length > 0);
+    const wordTokens = tokens.filter((token) => !isNameParticle(token.toUpperCase()));
+    const variants = new Set<string>();
+
+    for (let from = 0; from < tokens.length; from += 1) {
+      for (let to = from + 2; to <= tokens.length; to += 1) {
+        const run = tokens.slice(from, to);
+        const edges = [run[0], run[run.length - 1]];
+
+        // A run must start and end on a real word, never on "de", "la", ...
+        if (edges.every((token) => token && !isNameParticle(token.toUpperCase()))) {
+          variants.add(run.join(' '));
+        }
+      }
+    }
+
+    const surnames = new Set(wordTokens.filter((token) => token.length >= 4).slice(-2));
+
+    for (const variant of variants) {
+      collectVariantMatches({
+        canonicalHash: name.rawValueHash,
+        claimed,
+        foldedText,
+        found,
+        known,
+        nameReplacement,
+        options,
+        requireHonorific: false,
+        text,
+        variant,
+      });
+    }
+
+    for (const surname of surnames) {
+      collectVariantMatches({
+        canonicalHash: name.rawValueHash,
+        claimed,
+        foldedText,
+        found,
+        known,
+        nameReplacement,
+        options,
+        requireHonorific: true,
+        text,
+        variant: surname,
+      });
+    }
+  }
+
+  return found;
+}
+
+function collectVariantMatches(input: {
+  canonicalHash: string;
+  claimed: Set<string>;
+  foldedText: string;
+  found: DetectionResult[];
+  known: readonly DetectionResult[];
+  nameReplacement: ReplacementType;
+  options: DetectionEngineOptions;
+  requireHonorific: boolean;
+  text: string;
+  variant: string;
+}): void {
+  const pattern = new RegExp(
+    `(?<![a-z0-9])${input.variant.split(' ').map(escapeRegex).join('[ \t\r\n,]+')}(?![a-z0-9])`,
+    'gu',
+  );
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(input.foldedText)) !== null) {
+    const startOffset = match.index;
+    const endOffset = startOffset + match[0].length;
+    const key = `${startOffset}:${endOffset}`;
+
+    if (
+      input.claimed.has(key) ||
+      input.known.some(
+        (detection) => detection.startOffset < endOffset && startOffset < detection.endOffset,
+      )
+    ) {
+      continue;
+    }
+
+    if (
+      input.requireHonorific &&
+      !HONORIFIC_BEFORE_SURNAME.test(
+        foldForMatching(input.text.slice(Math.max(0, startOffset - 16), startOffset)),
+      )
+    ) {
+      continue;
+    }
+
+    input.claimed.add(key);
+
+    const rawValue = input.text.slice(startOffset, endOffset);
+    const contextWindow = input.text.slice(Math.max(0, startOffset - 24), endOffset + 24);
+
+    input.found.push({
+      category: 'personal_data',
+      confidence: 0.78,
+      contextWindowHash: hashValue(contextWindow, input.options.hashSecret),
+      endOffset,
+      entityType: 'person_name',
+      previewMasked: maskPreview(rawValue, input.nameReplacement, 'person_name'),
+      // Same hash as the full name: the same person gets the same pseudonym everywhere.
+      rawValueHash: input.canonicalHash,
+      replacementType: input.nameReplacement,
+      ruleId: 'name-coreference-v1',
+      startOffset,
+    });
+  }
+}
+
 function detectStandalonePersonNames(
   text: string,
   options: DetectionEngineOptions,
 ): DetectionResult[] {
   const detections: DetectionResult[] = [];
+
+  if (!isEntityEnabled('person_name', options)) {
+    return detections;
+  }
+
+  const nameReplacement = effectiveReplacement('person_name', 'redact', options);
   const standaloneNamePattern =
     /\b([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:[ \t]+(?:da|de|del|di|dos|la|las|los|van|von)?[ \t]*[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,5})\b/gu;
   let match: RegExpExecArray | null;
 
   while ((match = standaloneNamePattern.exec(text)) !== null) {
-    const rawValue = (match[1] ?? '').replace(/\s+/gu, ' ').trim();
-    const offsets = resolveOffsets(match, match[1] ?? match[0]);
+    const matchedName = trimNameTail(match[1] ?? match[0]);
+    const rawValue = matchedName.replace(/\s+/gu, ' ').trim();
+    const offsets = resolveOffsets(match, matchedName);
 
     if (
       !isLikelyPersonName(rawValue) ||
@@ -463,9 +766,9 @@ function detectStandalonePersonNames(
       contextWindowHash: hashValue(contextWindow, options.hashSecret),
       endOffset: offsets.endOffset,
       entityType: 'person_name',
-      previewMasked: '[PERSON_NAME REDACTADO]',
-      rawValueHash: hashValue(rawValue, options.hashSecret),
-      replacementType: 'redact',
+      previewMasked: maskPreview(rawValue, nameReplacement, 'person_name'),
+      rawValueHash: hashValue(canonicalNameForHash(rawValue), options.hashSecret),
+      replacementType: nameReplacement,
       ruleId: 'standalone-person-name-v1',
       startOffset: offsets.startOffset,
     });
@@ -676,9 +979,38 @@ function isLikelyPersonName(value: string): boolean {
 
   const normalized = normalizeForRules(value);
   const disallowedNameTokens = [
+    'ANEXO',
+    'ANTECEDENTES',
     'AREA',
+    'ARTICULO',
     'ATENCION',
     'BASE',
+    'CAPITULO',
+    'COMPLEMENTARIAS',
+    'CONCLUSIONES',
+    'CONSIDERANDO',
+    'CUARTO',
+    'DEFINICIONES',
+    'DEROGATORIAS',
+    'DISPOSICION',
+    'DISPOSICIONES',
+    'FINALES',
+    'FINALIDAD',
+    'FUNDAMENTOS',
+    'GENERALES',
+    'OBJETO',
+    'PRIMERA',
+    'PRIMERO',
+    'QUINTO',
+    'RESUELVE',
+    'SECCION',
+    'SEGUNDA',
+    'SEGUNDO',
+    'TERCERA',
+    'TERCERO',
+    'TITULO',
+    'TRANSITORIAS',
+    'VISTOS',
     'CATEGORIAS',
     'CITA',
     'COMUNICACION',

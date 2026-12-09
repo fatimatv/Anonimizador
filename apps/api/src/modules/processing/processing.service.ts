@@ -60,7 +60,9 @@ export class ProcessingService {
       });
       await this.options.jobRepository.updateDocumentStatus(document.id, 'detecting_entities');
       failureReason = 'local_detection_failed';
-      const detectionResult = this.options.detectionService.detect(extraction.text);
+      const job = await this.options.jobRepository.getJobById(document.jobId);
+      const config = job?.anonymizationConfig ?? null;
+      const detectionResult = this.options.detectionService.detect(extraction.text, config);
       await this.options.jobRepository.createDetectedEntities(
         document.id,
         detectionResult.detections,
@@ -80,6 +82,7 @@ export class ProcessingService {
         resourceType: 'document',
         result: 'success',
         metadata: {
+          disabledEntityTypes: detectionResult.summary.disabledEntityTypes ?? [],
           entityCounts: safeEntityCounts(detectionResult.summary.entityCounts),
           jobId: document.jobId,
           riskLevel: detectionResult.summary.riskLevel,
@@ -90,6 +93,9 @@ export class ProcessingService {
       failureReason = 'local_anonymization_failed';
       await this.options.jobRepository.updateDocumentStatus(document.id, 'anonymizing');
       const anonymizationResult = this.options.anonymizationService.anonymize({
+        config,
+        // Documents of one batch are read together: keep the same person's pseudonym stable.
+        pseudonymScheme: (job?.totalFiles ?? 1) > 1 ? 'stable' : 'sequential',
         detections: detectionResult.detections,
         text: extraction.text,
       });
@@ -111,6 +117,13 @@ export class ProcessingService {
         anonymizedContentHash,
         anonymizedStorageKey: anonymizedFile.storageKey,
       });
+      // The original is only needed again to rebuild redaction boxes on PDFs. Every other
+      // format is re-rendered from the anonymized text, so drop it right away.
+      if (document.originalMimeType !== 'application/pdf') {
+        await this.options.storageService.deleteVerified(document.originalStorageKey);
+        await this.options.jobRepository.clearOriginalStorageKey(document.id);
+      }
+
       await this.options.jobRepository.updateDocumentStatus(document.id, 'needs_review');
       this.options.auditService.record({
         actorUserId: null,
@@ -186,9 +199,11 @@ export class ProcessingService {
       return;
     }
 
-    if (job.processedFiles > 0) {
-      await this.options.jobRepository.updateJobStatus(jobId, 'needs_review');
-    }
+    // Every document failed: say so instead of leaving the job in "processing" forever.
+    await this.options.jobRepository.updateJobStatus(
+      jobId,
+      job.processedFiles > 0 ? 'needs_review' : 'failed',
+    );
   }
 }
 

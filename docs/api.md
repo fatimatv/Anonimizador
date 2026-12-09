@@ -197,3 +197,26 @@ La respuesta confirma cantidad de documentos afectados:
 ```
 
 La operacion elimina archivos temporales originales y anonimizados, marca metadatos como `deleted` y registra auditoria no sensible.
+
+## Categorias de datos a anonimizar
+
+`POST /uploads/batch` acepta un campo multipart `config` (JSON, antes de los archivos, max 8192 caracteres):
+
+```json
+{
+  "profile": "balanced",
+  "categories": ["identity", "contact"],
+  "enabledEntityTypes": ["email", "dni"],
+  "maskingPolicy": "strict",
+  "replacementOverrides": { "person_name": "pseudonymize" }
+}
+```
+
+Precedencia: `enabledEntityTypes` > `categories` > `profile` > todo. Una configuracion vacia o invalida responde 400 `invalid_anonymization_config`. `GET /uploads/limits` devuelve el catalogo (`anonymization.groups`, `profiles`, `replacementTypes`) y `processingMode`. Sin `config` se anonimiza todo, como antes. Con varios archivos los seudonimos son estables entre documentos (`PERSON_NAME_A1B2C3`).
+
+## Lote
+
+- `GET /jobs/:jobId/download-anonymized-zip?format=txt|docx|pdf`: ZIP con los documentos aprobados (409 `no_approved_documents` si no hay). Nombres neutros `anonimizado-001.ext`.
+- `POST /documents/render-batch`: sin estado; recibe `{ "format": "txt", "documents": [{ "text": "..." }] }` (max 50) y devuelve un ZIP sin guardar nada. Usado en modo efimero.
+- Un job cuyos documentos fallan todos termina en `failed`.
+- `GET /jobs/:jobId/deletion-proof`: comprueba que no queda rastro del job eliminado.

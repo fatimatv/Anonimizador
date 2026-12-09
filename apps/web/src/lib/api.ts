@@ -8,16 +8,19 @@ export interface CurrentUser {
 }
 
 export interface Job {
+  /** True when the server stored nothing: results live only in this browser session. */
+  ephemeral?: boolean;
   id: string;
   status: string;
   totalFiles: number;
   processedFiles?: number;
   failedFiles?: number;
   riskLevel?: string;
-  expiresAt?: string;
+  expiresAt?: string | null;
 }
 
 export interface DetectionSummary {
+  disabledEntityTypes?: string[];
   entityCounts: Record<string, number>;
   riskLevel: string;
   rulesVersion: string;
@@ -144,8 +147,48 @@ export async function currentSession() {
   return await apiJson<{ user: CurrentUser }>('/auth/me');
 }
 
-export async function uploadBatch(files: File[]) {
+export interface EntityGroupInfo {
+  description: string;
+  entityTypes: string[];
+  id: string;
+  label: string;
+}
+
+export interface AnonymizationProfileInfo {
+  description: string;
+  groups: string[];
+  id: string;
+  label: string;
+  maskingPolicy: 'balanced' | 'strict';
+}
+
+export interface UploadLimits {
+  anonymization?: {
+    defaultMaskingPolicy: 'balanced' | 'strict';
+    groups: EntityGroupInfo[];
+    profiles: AnonymizationProfileInfo[];
+  };
+  maxBatchFiles: number;
+  maxFileSizeMb: number;
+  processingMode?: 'ephemeral' | 'persistent';
+}
+
+export interface UploadConfig {
+  categories?: string[];
+  maskingPolicy?: 'balanced' | 'strict';
+  profile?: string;
+}
+
+export async function getUploadLimits() {
+  return await apiJson<UploadLimits>('/uploads/limits');
+}
+
+export async function uploadBatch(files: File[], config?: UploadConfig) {
   const formData = new FormData();
+
+  if (config) {
+    formData.append('config', JSON.stringify(config));
+  }
 
   for (const file of files) {
     formData.append('files', file);
@@ -204,6 +247,29 @@ export async function downloadAnonymized(
   format: AnonymizedOutputFormat = 'txt',
 ) {
   return await apiDownload(`/documents/${documentId}/download-anonymized?format=${format}`);
+}
+
+export async function downloadJobZip(jobId: string, format: AnonymizedOutputFormat = 'txt') {
+  return await apiDownload(`/jobs/${jobId}/download-anonymized-zip?format=${format}`);
+}
+
+/** Stateless: sends the anonymized texts, receives a ZIP, nothing is stored server-side. */
+export async function renderBatchZip(input: {
+  documents: Array<{ text: string }>;
+  format: AnonymizedOutputFormat;
+}) {
+  const response = await fetch(`${apiBase}/documents/render-batch`, {
+    body: JSON.stringify(input),
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    method: 'POST',
+  });
+
+  if (!response.ok) {
+    throw await apiErrorFrom(response);
+  }
+
+  return await response.blob();
 }
 
 export async function renderAnonymizedText(input: {

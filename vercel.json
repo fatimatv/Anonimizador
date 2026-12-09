@@ -1,6 +1,12 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "buildCommand": "pnpm --filter @document-anonymizer/rules-engine build && pnpm --filter @document-anonymizer/web build",
+  "crons": [
+    {
+      "path": "/api/cron/retention",
+      "schedule": "0 3 * * *"
+    }
+  ],
   "framework": "nextjs",
   "functions": {
     "api/**/*.ts": {

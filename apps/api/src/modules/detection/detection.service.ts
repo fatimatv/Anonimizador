@@ -1,5 +1,7 @@
+import { randomBytes } from 'node:crypto';
 import {
   detectSensitiveEntities,
+  type AnonymizationConfig,
   RULES_ENGINE_VERSION,
   type DetectionEngineOptions,
   type DetectionEngineResult,
@@ -10,9 +12,17 @@ export interface DetectionServiceResult extends DetectionEngineResult {
 }
 
 export class DetectionService {
-  detect(text: string): DetectionServiceResult {
+  detect(text: string, config?: AnonymizationConfig | null): DetectionServiceResult {
     const hashSecret = resolveDetectionHashSecret();
-    const detectionOptions: DetectionEngineOptions = hashSecret ? { hashSecret } : {};
+    const detectionOptions: DetectionEngineOptions = {
+      ...(hashSecret ? { hashSecret } : {}),
+      ...(config
+        ? {
+            enabledEntityTypes: config.enabledEntityTypes,
+            replacementOverrides: config.replacementOverrides,
+          }
+        : {}),
+    };
     const result = detectSensitiveEntities(text, detectionOptions);
 
     return {
@@ -33,5 +43,9 @@ function resolveDetectionHashSecret(): string | undefined {
     throw new Error('DETECTION_HASH_SECRET or AUDIT_HASH_SECRET is required in production');
   }
 
-  return process.env.SESSION_SECRET;
+  // Never fall back to an unkeyed hash: low-entropy values (DNI, phone) would be trivially
+  // reversible. Without configuration use a random secret that only lives in this process.
+  return process.env.SESSION_SECRET ?? processFallbackSecret;
 }
+
+const processFallbackSecret = randomBytes(32).toString('hex');

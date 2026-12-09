@@ -23,12 +23,15 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import {
   ApiError,
   approveDocument,
+  downloadJobZip,
+  renderBatchZip,
   currentSession,
   deleteJob,
   downloadAnonymized,
   getAnonymizedPreview,
   getDetections,
   getJob,
+  getUploadLimits,
   login,
   logout,
   publicLogin,
@@ -41,6 +44,7 @@ import {
   type DetectionItem,
   type DocumentItem,
   type JobDetail,
+  type UploadLimits,
 } from '../lib/api';
 
 const statusLabels: Record<string, string> = {
@@ -77,12 +81,16 @@ export default function HomePage() {
   const [editedPreview, setEditedPreview] = useState('');
   const [downloadFormat, setDownloadFormat] = useState<AnonymizedOutputFormat>('txt');
   const [activeTab, setActiveTab] = useState<MainTab>('workspace');
+  const [uploadLimits, setUploadLimits] = useState<UploadLimits | null>(null);
+  const [profileId, setProfileId] = useState<string>('balanced');
+  const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedDocument = useMemo(() => {
     return jobDetail?.documents.find((document) => document.id === selectedDocumentId) ?? null;
   }, [jobDetail, selectedDocumentId]);
+  const isEphemeral = jobDetail?.job.ephemeral === true;
   const canUpload = user?.role === 'admin' || user?.role === 'operator';
   const canReview =
     user?.role === 'admin' || user?.role === 'reviewer' || user?.role === 'operator';
@@ -103,7 +111,7 @@ export default function HomePage() {
   }, []);
 
   const refreshJob = useCallback(async () => {
-    if (!jobDetail?.job.id) {
+    if (!jobDetail?.job.id || jobDetail.job.ephemeral) {
       return;
     }
 
@@ -112,13 +120,45 @@ export default function HomePage() {
     } catch (error) {
       showError(error);
     }
-  }, [jobDetail?.job.id, showError]);
+  }, [jobDetail?.job.ephemeral, jobDetail?.job.id, showError]);
+
+  // Queued jobs (worker path) finish in the background: poll until they settle.
+  const jobId = jobDetail?.job.id;
+  const jobIsRunning =
+    !isEphemeral && (jobDetail?.job.status === 'queued' || jobDetail?.job.status === 'processing');
+
+  useEffect(() => {
+    if (!jobId || !jobIsRunning) {
+      return;
+    }
+
+    const timer = window.setInterval(() => {
+      getJob(jobId)
+        .then((next) => setJobDetail(next))
+        .catch(() => undefined);
+    }, 2500);
+
+    return () => window.clearInterval(timer);
+  }, [jobId, jobIsRunning]);
 
   useEffect(() => {
     currentSession()
       .then((session) => setUser(session.user))
       .catch(() => setUser(null));
   }, []);
+
+  useEffect(() => {
+    if (!user) {
+      return;
+    }
+
+    getUploadLimits()
+      .then((limits) => {
+        setUploadLimits(limits);
+        setSelectedGroups(limits.anonymization?.groups.map((group) => group.id) ?? []);
+      })
+      .catch(() => setUploadLimits(null));
+  }, [user]);
 
   useEffect(() => {
     if (!selectedDocumentId) {
@@ -133,10 +173,15 @@ export default function HomePage() {
       return;
     }
 
+    if (isEphemeral) {
+      setDetections([]);
+      return;
+    }
+
     getDetections(selectedDocumentId)
       .then((result) => setDetections(result.detections))
       .catch((error) => showError(error));
-  }, [selectedDocument, selectedDocumentId, showError]);
+  }, [isEphemeral, selectedDocument, selectedDocumentId, showError]);
 
   useEffect(() => {
     if (!selectedDocumentId || !canReview || selectedDocument?.status !== 'needs_review') {
@@ -262,7 +307,28 @@ export default function HomePage() {
     setNotice(null);
 
     try {
-      const upload = await uploadBatch(files);
+      const catalogue = uploadLimits?.anonymization;
+      const allGroupIds = catalogue?.groups.map((group) => group.id) ?? [];
+      const everythingSelected =
+        allGroupIds.length === 0 || allGroupIds.every((id) => selectedGroups.includes(id));
+
+      if (catalogue && selectedGroups.length === 0) {
+        setNotice('Selecciona al menos una categoria para anonimizar');
+        setBusy(false);
+        return;
+      }
+
+      const upload = await uploadBatch(
+        files,
+        catalogue
+          ? {
+              categories: everythingSelected ? allGroupIds : selectedGroups,
+              maskingPolicy:
+                catalogue.profiles.find((profile) => profile.id === profileId)?.maskingPolicy ??
+                catalogue.defaultMaskingPolicy,
+            }
+          : undefined,
+      );
       const uploadedFiles = files;
 
       setJobDetail(upload);
@@ -290,7 +356,7 @@ export default function HomePage() {
     try {
       const document = jobDetail?.documents.find((candidate) => candidate.id === documentId);
 
-      if (document?.anonymizedPreview && user?.role === 'operator') {
+      if (document?.anonymizedPreview && (isEphemeral || user?.role === 'operator')) {
         const nextStatus = action === 'approve' ? 'approved' : 'rejected';
         const nextPreview =
           documentId === selectedDocumentId && editedPreview.trim().length > 0
@@ -332,7 +398,7 @@ export default function HomePage() {
         (candidate) => candidate.id === selectedDocumentId,
       );
 
-      if (document?.anonymizedPreview && user?.role === 'operator') {
+      if (document?.anonymizedPreview && (isEphemeral || user?.role === 'operator')) {
         setAnonymizedPreview(editedPreview);
         setJobDetail((current) =>
           current
@@ -403,6 +469,94 @@ export default function HomePage() {
     }
   }
 
+  const batchSummary = useMemo(() => {
+    const documents = jobDetail?.documents ?? [];
+    const totals: Record<string, number> = {};
+
+    for (const document of documents) {
+      for (const [type, count] of Object.entries(document.detectionSummary?.entityCounts ?? {})) {
+        totals[type] = (totals[type] ?? 0) + count;
+      }
+    }
+
+    const lowRisk = documents.filter(
+      (document) =>
+        document.status === 'needs_review' &&
+        (document.detectionSummary?.riskLevel ?? 'low') === 'low',
+    );
+
+    return {
+      approved: documents.filter((document) => document.status === 'approved').length,
+      lowRisk,
+      total: Object.values(totals).reduce((sum, count) => sum + count, 0),
+      totals,
+    };
+  }, [jobDetail]);
+
+  async function handleApproveLowRisk() {
+    if (batchSummary.lowRisk.length === 0) {
+      return;
+    }
+
+    setBusy(true);
+    setNotice(null);
+
+    try {
+      if (isEphemeral || user?.role === 'operator') {
+        const ids = new Set(batchSummary.lowRisk.map((document) => document.id));
+
+        setJobDetail((current) =>
+          current
+            ? {
+                ...current,
+                documents: current.documents.map((document) =>
+                  ids.has(document.id) ? { ...document, status: 'approved' } : document,
+                ),
+              }
+            : current,
+        );
+      } else {
+        for (const document of batchSummary.lowRisk) {
+          await approveDocument(document.id);
+        }
+
+        await refreshJob();
+      }
+
+      setNotice(`${batchSummary.lowRisk.length} documento(s) de riesgo bajo aprobados`);
+    } catch (error) {
+      showError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDownloadZip() {
+    if (!jobDetail) {
+      return;
+    }
+
+    setBusy(true);
+    setNotice(null);
+
+    try {
+      const blob = isEphemeral
+        ? await renderBatchZip({
+            documents: jobDetail.documents
+              .filter((document) => document.status === 'approved' && document.anonymizedPreview)
+              .map((document) => ({ text: document.anonymizedPreview ?? '' })),
+            format: downloadFormat,
+          })
+        : await downloadJobZip(jobDetail.job.id, downloadFormat);
+
+      downloadBlob(blob, 'anonimizados.zip');
+    } catch (error) {
+      showError(error);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDeleteJob() {
     if (!jobDetail) {
       return;
@@ -412,14 +566,18 @@ export default function HomePage() {
     setNotice(null);
 
     try {
-      await deleteJob(jobDetail.job.id);
+      // An ephemeral job never existed on the server: discarding it is purely local.
+      if (!jobDetail.job.ephemeral) {
+        await deleteJob(jobDetail.job.id);
+      }
+
       setJobDetail(null);
       setSelectedDocumentId(null);
       setDetections([]);
       setAnonymizedPreview(null);
       setEditedPreview('');
       setUploadedFilesByDocumentId({});
-      setNotice('Job eliminado');
+      setNotice(jobDetail.job.ephemeral ? 'Resultados descartados' : 'Job eliminado');
     } catch (error) {
       showError(error);
     } finally {
@@ -651,6 +809,68 @@ export default function HomePage() {
                       'Aun no hay documentos seleccionados'
                     )}
                   </div>
+                  {uploadLimits?.anonymization ? (
+                    <fieldset className="space-y-3 rounded-md border border-[#dfe3ef] p-3">
+                      <legend className="px-1 text-xs font-extrabold text-[#011EF4]">
+                        Que anonimizar
+                      </legend>
+                      <div className="flex flex-wrap gap-2">
+                        {uploadLimits.anonymization.profiles.map((profile) => (
+                          <button
+                            aria-pressed={profileId === profile.id}
+                            className={
+                              profileId === profile.id
+                                ? 'rounded-md bg-[#011EF4] px-2 py-1 text-xs font-bold text-white'
+                                : 'rounded-md border border-[#dfe3ef] bg-white px-2 py-1 text-xs font-bold text-[#374151]'
+                            }
+                            disabled={busy}
+                            key={profile.id}
+                            onClick={() => {
+                              setProfileId(profile.id);
+                              setSelectedGroups([...profile.groups]);
+                            }}
+                            title={profile.description}
+                            type="button"
+                          >
+                            {profile.label}
+                          </button>
+                        ))}
+                      </div>
+                      <ul className="space-y-1">
+                        {uploadLimits.anonymization.groups.map((group) => (
+                          <li key={group.id}>
+                            <label className="flex items-start gap-2 text-sm text-[#374151]">
+                              <input
+                                checked={selectedGroups.includes(group.id)}
+                                className="mt-1"
+                                disabled={busy}
+                                onChange={(event) => {
+                                  setProfileId('custom');
+                                  setSelectedGroups((current) =>
+                                    event.target.checked
+                                      ? [...current, group.id]
+                                      : current.filter((id) => id !== group.id),
+                                  );
+                                }}
+                                type="checkbox"
+                              />
+                              <span>
+                                <span className="font-bold">{group.label}</span>
+                                <span className="block text-xs text-[#6F7072]">
+                                  {group.description}
+                                </span>
+                              </span>
+                            </label>
+                          </li>
+                        ))}
+                      </ul>
+                      {selectedGroups.includes('sensitive') ? null : (
+                        <p className="text-xs font-semibold text-amber-800">
+                          Datos sensibles desactivados: salud, biometria y menores no se analizaran.
+                        </p>
+                      )}
+                    </fieldset>
+                  ) : null}
                   <button
                     className="ialaw-button-primary w-full"
                     disabled={!canUpload || busy}
@@ -676,7 +896,50 @@ export default function HomePage() {
                       <Metric label="Estado" value={labelForStatus(jobDetail.job.status)} />
                       <Metric label="Archivos" value={String(jobDetail.job.totalFiles)} />
                       <Metric label="Riesgo" value={jobDetail.job.riskLevel ?? 'low'} />
+                      {jobDetail.documents.length > 1 ? (
+                        <>
+                          <Metric
+                            label="Aprobados"
+                            value={`${batchSummary.approved} de ${jobDetail.documents.length}`}
+                          />
+                          <Metric
+                            label="Datos detectados"
+                            value={`${batchSummary.total} (${Object.entries(batchSummary.totals)
+                              .sort((a, b) => b[1] - a[1])
+                              .slice(0, 3)
+                              .map(([type, count]) => `${type}: ${count}`)
+                              .join(', ')})`}
+                          />
+                        </>
+                      ) : null}
+                      {selectedDocument?.detectionSummary?.disabledEntityTypes?.length ? (
+                        <Metric
+                          label="Sin analizar"
+                          value={selectedDocument.detectionSummary.disabledEntityTypes.join(', ')}
+                        />
+                      ) : null}
                     </div>
+                    {jobDetail.documents.length > 1 && canReview ? (
+                      <div className="mt-4 grid gap-2">
+                        <button
+                          className="ialaw-button-primary w-full"
+                          disabled={busy || batchSummary.lowRisk.length === 0}
+                          onClick={handleApproveLowRisk}
+                          type="button"
+                        >
+                          Aprobar los de riesgo bajo ({batchSummary.lowRisk.length})
+                        </button>
+                        <button
+                          className="ialaw-button-primary w-full"
+                          disabled={busy || batchSummary.approved === 0}
+                          onClick={handleDownloadZip}
+                          type="button"
+                        >
+                          <Download size={17} aria-hidden="true" />
+                          Descargar aprobados (.zip)
+                        </button>
+                      </div>
+                    ) : null}
                     <button
                       className="mt-4 inline-flex h-10 w-full items-center justify-center gap-2 rounded-md border border-red-200 bg-red-50 px-4 text-sm font-semibold text-red-950 disabled:opacity-50"
                       disabled={busy || user.role === 'reviewer'}
@@ -685,8 +948,14 @@ export default function HomePage() {
                       type="button"
                     >
                       <Trash2 size={17} aria-hidden="true" />
-                      Eliminar carga
+                      {isEphemeral ? 'Descartar resultados' : 'Eliminar carga'}
                     </button>
+                    {isEphemeral ? (
+                      <p className="mt-3 text-xs leading-5 text-[#6F7072]">
+                        Modo efimero: el servidor no guardo archivos ni resultados. Descarga lo que
+                        necesites antes de cerrar o recargar esta pagina.
+                      </p>
+                    ) : null}
                   </>
                 ) : (
                   <p className="mt-4 text-sm text-[#6F7072]">No hay lote activo.</p>
@@ -1045,8 +1314,8 @@ function MethodologyView() {
             </p>
             <p className="mt-2 text-sm leading-6 text-[#6F7072]">
               La información existe mientras se extrae texto, se detectan patrones sensibles y se
-              genera el resultado. Al terminar, la plataforma no crea un expediente ni una biblioteca
-              histórica con los documentos cargados.
+              genera el resultado. Al terminar, la plataforma no crea un expediente ni una
+              biblioteca histórica con los documentos cargados.
             </p>
           </section>
           <section className="rounded-md border border-[#dfe3ef] bg-white p-4">
@@ -1055,7 +1324,9 @@ function MethodologyView() {
             </p>
             <ul className="mt-3 space-y-2 text-sm leading-6 text-[#374151]">
               <li>La descarga se habilita solo después de revisar el texto anonimizado.</li>
-              <li>El resultado se obtiene en la sesión actual, sin crear una cuenta obligatoria.</li>
+              <li>
+                El resultado se obtiene en la sesión actual, sin crear una cuenta obligatoria.
+              </li>
               <li>La app muestra detecciones enmascaradas, no valores personales completos.</li>
             </ul>
           </section>
@@ -1083,9 +1354,7 @@ function MethodologyView() {
           <section>
             <div className="flex items-center gap-2 text-[#011EF4]">
               <Trash2 size={18} aria-hidden="true" />
-              <h3 className="text-sm font-extrabold uppercase tracking-wide">
-                Qué no almacenamos
-              </h3>
+              <h3 className="text-sm font-extrabold uppercase tracking-wide">Qué no almacenamos</h3>
             </div>
             <ul className="mt-3 space-y-2 text-sm leading-6 text-[#374151]">
               <li>El documento original cargado.</li>
@@ -1097,9 +1366,7 @@ function MethodologyView() {
           <section>
             <div className="flex items-center gap-2 text-[#011EF4]">
               <ClipboardCheck size={18} aria-hidden="true" />
-              <h3 className="text-sm font-extrabold uppercase tracking-wide">
-                Qué sí registramos
-              </h3>
+              <h3 className="text-sm font-extrabold uppercase tracking-wide">Qué sí registramos</h3>
             </div>
             <ul className="mt-3 space-y-2 text-sm leading-6 text-[#374151]">
               <li>Estado técnico de la operación: procesado, fallido, aprobado o eliminado.</li>

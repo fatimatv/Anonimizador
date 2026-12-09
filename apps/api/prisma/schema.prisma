@@ -39,6 +39,8 @@ model Job {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   expiresAt       DateTime?
+  // Entity categories and replacement strategy chosen at upload time.
+  anonymizationConfig Json?
 
   createdBy User       @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
   documents Document[]

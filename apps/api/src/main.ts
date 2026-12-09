@@ -16,6 +16,10 @@ import {
   InMemoryProcessingQueue,
   type ProcessingQueue,
 } from './modules/processing/processing.queue.js';
+import {
+  resolveProcessingMode,
+  type ProcessingMode,
+} from './modules/processing/ephemeral.service.js';
 import type { ProcessingService } from './modules/processing/processing.service.js';
 import type { StorageService } from './modules/storage/storage.service.js';
 import { FileValidationService } from './modules/upload/file-validation.service.js';
@@ -32,6 +36,7 @@ export interface BuildAppOptions {
   deletionService?: DeletionService;
   enableRetentionCleanup?: boolean;
   jobRepository?: JobRepository;
+  processingMode?: ProcessingMode;
   processingQueue?: ProcessingQueue;
   sessionService?: SessionService;
   storageService?: StorageService;
@@ -162,6 +167,7 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   const {
     auditService,
     deletionService,
+    ephemeralProcessingService,
     jobRepository,
     processingService,
     storageService,
@@ -194,9 +200,11 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<FastifyIn
   });
   await registerUploadRoutes(app, {
     auditService,
+    ephemeralProcessingService,
     fileValidationService: new FileValidationService(uploadLimits),
     getCurrentUser: (request) => getCurrentUserFromRequest(request, authOptions),
     jobRepository,
+    processingMode: options.processingMode ?? resolveProcessingMode(),
     processingQueue,
     storageService,
     ttlMinutes: Number(process.env.TEMP_FILE_TTL_MINUTES ?? 60),
@@ -228,12 +236,16 @@ function registerRetentionCleanup(app: FastifyInstance, deletionService: Deletio
     return;
   }
 
-  const interval = setInterval(() => {
-    deletionService.deleteExpiredJobs().catch((error: unknown) => {
+  const runCycle = () => {
+    deletionService.runRetentionCycle().catch((error: unknown) => {
       const errorName = error instanceof Error ? error.name : 'UnknownError';
       console.error('retention_cleanup_failed', { errorName });
     });
-  }, intervalMs);
+  };
+  const interval = setInterval(runCycle, intervalMs);
+
+  // Purge anything left behind by a crash before the first interval elapses.
+  runCycle();
 
   interval.unref();
   app.addHook('onClose', () => {

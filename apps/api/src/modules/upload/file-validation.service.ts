@@ -4,6 +4,7 @@ import type { UploadLimits } from './upload.config.js';
 
 export type UploadValidationErrorCode =
   | 'empty_batch'
+  | 'invalid_anonymization_config'
   | 'empty_file'
   | 'file_too_large'
   | 'mime_mismatch'

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AnonymizationConfig,
   AnonymizationSummary,
   DetectionResult,
   EntityCategory,
@@ -32,6 +33,7 @@ export type DocumentStatus =
   | 'uploaded';
 
 export interface JobRecord {
+  anonymizationConfig: AnonymizationConfig | null;
   id: string;
   createdByUserId: string;
   status: JobStatus;
@@ -45,6 +47,7 @@ export interface JobRecord {
 }
 
 export interface DetectionSummaryRecord {
+  disabledEntityTypes?: EntityType[];
   entityCounts: Partial<Record<EntityType, number>>;
   riskLevel: RiskLevel;
   rulesVersion: string;
@@ -98,6 +101,7 @@ export interface DetectedEntityRecord {
 }
 
 export interface CreateJobInput {
+  anonymizationConfig?: AnonymizationConfig | null;
   createdByUserId: string;
   expiresAt: Date;
   totalFiles: number;
@@ -129,7 +133,13 @@ export interface JobRepository {
   getJobById(jobId: string): Promise<JobRecord | null>;
   incrementFailedFiles(jobId: string): Promise<void>;
   incrementProcessedFiles(jobId: string): Promise<void>;
+  clearOriginalStorageKey(documentId: string): Promise<DocumentRecord | null>;
+  listActiveStorageKeys(): Promise<string[]>;
   listExpiredJobs(now: Date): Promise<JobRecord[]>;
+  /**
+   * Marks the job deleted AND scrubs everything derived from the documents: detected
+   * entities, storage keys, content/file-name hashes and validation summaries.
+   */
   markJobDeleted(jobId: string): Promise<JobRecord | null>;
   updateDocumentStatus(documentId: string, status: DocumentStatus): Promise<DocumentRecord | null>;
   updateDocumentValidationSummary(
@@ -172,7 +182,7 @@ export class InMemoryJobRepository implements JobRepository {
     const records = detections.map((detection) => ({
       category: detection.category,
       confidence: detection.confidence,
-      contextWindowHash: detection.contextWindowHash ?? null,
+      contextWindowHash: null,
       createdAt: now,
       documentId,
       endOffset: detection.endOffset,
@@ -193,6 +203,7 @@ export class InMemoryJobRepository implements JobRepository {
   async createJob(input: CreateJobInput): Promise<JobRecord> {
     const now = new Date().toISOString();
     const job: JobRecord = {
+      anonymizationConfig: input.anonymizationConfig ?? null,
       createdAt: now,
       createdByUserId: input.createdByUserId,
       expiresAt: input.expiresAt.toISOString(),
@@ -251,6 +262,48 @@ export class InMemoryJobRepository implements JobRepository {
     return this.jobs.get(jobId) ?? null;
   }
 
+  async clearOriginalStorageKey(documentId: string): Promise<DocumentRecord | null> {
+    const document = this.documents.get(documentId);
+
+    if (!document) {
+      return null;
+    }
+
+    document.originalStorageKey = '';
+    document.updatedAt = new Date().toISOString();
+
+    return document;
+  }
+
+  async listActiveStorageKeys(): Promise<string[]> {
+    const keys: string[] = [];
+
+    for (const document of this.documents.values()) {
+      if (document.status === 'deleted') {
+        continue;
+      }
+
+      if (document.originalStorageKey) {
+        keys.push(document.originalStorageKey);
+      }
+
+      if (document.anonymizedStorageKey) {
+        keys.push(document.anonymizedStorageKey);
+      }
+    }
+
+    return keys;
+  }
+
+  /** Test helper: serialized view of everything this repository holds. */
+  snapshot(): string {
+    return JSON.stringify({
+      detectedEntities: [...this.detectedEntities.values()],
+      documents: [...this.documents.values()],
+      jobs: [...this.jobs.values()],
+    });
+  }
+
   async listExpiredJobs(now: Date): Promise<JobRecord[]> {
     return [...this.jobs.values()].filter((job) => {
       return job.status !== 'deleted' && new Date(job.expiresAt).getTime() <= now.getTime();
@@ -298,6 +351,13 @@ export class InMemoryJobRepository implements JobRepository {
       if (document.jobId === jobId) {
         document.status = 'deleted';
         document.updatedAt = now;
+        document.originalStorageKey = '';
+        document.anonymizedStorageKey = null;
+        document.contentHash = '';
+        document.anonymizedContentHash = null;
+        document.originalFileNameHash = 'deleted';
+        document.validationSummary = { extension: document.validationSummary.extension };
+        this.detectedEntities.delete(document.id);
       }
     }
 

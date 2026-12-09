@@ -1,5 +1,5 @@
 import type { Prisma, PrismaClient } from '@prisma/client';
-import type { DetectionResult } from '@document-anonymizer/rules-engine';
+import type { AnonymizationConfig, DetectionResult } from '@document-anonymizer/rules-engine';
 import type {
   CreateDocumentInput,
   CreateJobInput,
@@ -37,7 +37,7 @@ export class PrismaJobRepository implements JobRepository {
       data: detections.map((detection) => ({
         category: detection.category,
         confidence: detection.confidence,
-        contextWindowHash: detection.contextWindowHash ?? null,
+        contextWindowHash: null,
         documentId,
         endOffset: detection.endOffset,
         entityType: detection.entityType,
@@ -55,6 +55,9 @@ export class PrismaJobRepository implements JobRepository {
   async createJob(input: CreateJobInput): Promise<JobRecord> {
     const job = await this.prisma.job.create({
       data: {
+        ...(input.anonymizationConfig
+          ? { anonymizationConfig: toJson(input.anonymizationConfig) }
+          : {}),
         createdByUserId: input.createdByUserId,
         expiresAt: input.expiresAt,
         status: 'uploaded',
@@ -159,6 +162,32 @@ export class PrismaJobRepository implements JobRepository {
     });
   }
 
+  async clearOriginalStorageKey(documentId: string): Promise<DocumentRecord | null> {
+    return await this.updateDocument(documentId, {
+      originalStorageKey: null,
+    });
+  }
+
+  async listActiveStorageKeys(): Promise<string[]> {
+    const documents = await this.prisma.document.findMany({
+      select: {
+        anonymizedStorageKey: true,
+        originalStorageKey: true,
+      },
+      where: {
+        status: {
+          not: 'deleted',
+        },
+      },
+    });
+
+    return documents.flatMap((document) =>
+      [document.originalStorageKey, document.anonymizedStorageKey].filter(
+        (key): key is string => typeof key === 'string' && key.length > 0,
+      ),
+    );
+  }
+
   async listExpiredJobs(now: Date): Promise<JobRecord[]> {
     const jobs = await this.prisma.job.findMany({
       where: {
@@ -176,22 +205,37 @@ export class PrismaJobRepository implements JobRepository {
 
   async markJobDeleted(jobId: string): Promise<JobRecord | null> {
     try {
-      const job = await this.prisma.job.update({
-        data: {
-          documents: {
-            updateMany: {
-              data: {
-                status: 'deleted',
-              },
-              where: {},
+      const [, job] = await this.prisma.$transaction([
+        this.prisma.detectedEntity.deleteMany({
+          where: {
+            document: {
+              jobId,
             },
           },
-          status: 'deleted',
-        },
-        where: {
-          id: jobId,
-        },
-      });
+        }),
+        this.prisma.job.update({
+          data: {
+            documents: {
+              updateMany: {
+                data: {
+                  anonymizedContentHash: null,
+                  anonymizedStorageKey: null,
+                  contentHash: null,
+                  originalFileNameHash: 'deleted',
+                  originalStorageKey: null,
+                  status: 'deleted',
+                  validationSummary: {},
+                },
+                where: {},
+              },
+            },
+            status: 'deleted',
+          },
+          where: {
+            id: jobId,
+          },
+        }),
+      ]);
 
       return toJobRecord(job);
     } catch {
@@ -301,6 +345,7 @@ export class PrismaJobRepository implements JobRepository {
 
 function toJobRecord(job: NonNullable<PrismaJob>): JobRecord {
   return {
+    anonymizationConfig: (job.anonymizationConfig ?? null) as unknown as AnonymizationConfig | null,
     createdAt: job.createdAt.toISOString(),
     createdByUserId: job.createdByUserId,
     expiresAt: (job.expiresAt ?? job.createdAt).toISOString(),

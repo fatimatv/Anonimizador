@@ -27,6 +27,12 @@ export interface AnonymizationResult {
 
 export interface AnonymizationOptions {
   maskingPolicy?: 'balanced' | 'strict';
+  /**
+   * 'sequential' (default) numbers pseudonyms per document: PERSON_NAME_001, _002...
+   * 'stable' derives them from the keyed value hash, so the same value gets the same pseudonym
+   * in every document of a batch, even when documents are processed by different workers.
+   */
+  pseudonymScheme?: 'sequential' | 'stable';
 }
 
 export function anonymizeText(input: {
@@ -95,6 +101,12 @@ function replacementFor(
   }
 
   if (detection.replacementType === 'pseudonymize') {
+    if (options?.pseudonymScheme === 'stable') {
+      const digest = (detection.rawValueHash.split(':').pop() ?? '').slice(0, 6).toUpperCase();
+
+      return `${detection.entityType.toUpperCase()}_${digest}`;
+    }
+
     const key = `${detection.entityType}:${detection.rawValueHash}`;
     const existing = pseudonymState.get(key);
 
