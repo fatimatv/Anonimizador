@@ -317,6 +317,18 @@ const regexRules: DetectorRule[] = [
     validate: isLikelyPersonName,
   },
   {
+    // "el senor Ore", "la senora Quispe": a lone surname after an honorific is a person.
+    category: 'personal_data',
+    confidence: 0.8,
+    entityType: 'person_name',
+    pattern:
+      /\b(?:se[ñn]or(?:a|ita)?|sr\.?|sra\.?|srta\.?|don|do[ñn]a)[ \t]+([A-ZÁÉÍÓÚÜÑ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ'-]+(?:(?:[ \t]+(?:de|del|la|las|los|van|von))*[ \t]+[A-ZÁÉÍÓÚÜÑ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ'-]+){0,4})/giu,
+    replacementType: 'redact',
+    ruleId: 'honorific-surname-v1',
+    transformMatch: (match) => capitalizedPrefix(match[1] ?? ''),
+    validate: isLikelyHonorificName,
+  },
+  {
     category: 'confidential_data',
     confidence: 0.76,
     entityType: 'organization',
@@ -339,6 +351,7 @@ export function detectSensitiveEntities(
     ...runRules(text, contextualSensitiveRules, options),
     ...detectLegalNamedEntities(text, options),
     ...detectStandalonePersonNames(text, options),
+    ...detectNameLists(text, options),
   ]);
   const detections = resolveOverlaps([
     ...firstPass,
@@ -566,6 +579,151 @@ function trimNameTail(value: string): string {
 
     trimmed = trimmed.slice(0, lastSpace).trimEnd();
   }
+}
+
+const TITLE_WORDS = new Set([
+  'ABOGADA',
+  'ABOGADO',
+  'ALCALDE',
+  'ARBITRO',
+  'CONGRESISTA',
+  'CONSUMIDOR',
+  'CONSUMIDORA',
+  'CONTADOR',
+  'DENUNCIADA',
+  'DENUNCIADO',
+  'DENUNCIANTE',
+  'DIRECTOR',
+  'DIRECTORA',
+  'DOCTOR',
+  'DOCTORA',
+  'FISCAL',
+  'GERENTE',
+  'INGENIERO',
+  'JUEZ',
+  'JUEZA',
+  'MAGISTRADA',
+  'MAGISTRADO',
+  'MINISTRA',
+  'MINISTRO',
+  'NOTARIO',
+  'PRESIDENTA',
+  'PRESIDENTE',
+  'REPRESENTANTE',
+  'SECRETARIA',
+  'SECRETARIO',
+  'VOCAL',
+  'VOCALES',
+]);
+
+/** Leading run of capitalized words (lowercase particles allowed between), as a substring. */
+function capitalizedPrefix(value: string): string {
+  const tokenPattern = /[^ \t]+/gu;
+  let end = 0;
+  let pendingParticle = false;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenPattern.exec(value)) !== null) {
+    const token = match[0];
+
+    if (startsUppercaseOrDigit(token)) {
+      end = match.index + token.length;
+      pendingParticle = false;
+    } else if (!pendingParticle && isNameParticle(token.toUpperCase())) {
+      pendingParticle = true;
+    } else {
+      break;
+    }
+  }
+
+  return value.slice(0, end);
+}
+
+function isLikelyHonorificName(value: string): boolean {
+  if (/\d/u.test(value) || !hasProperNameCapitalization(value)) {
+    return false;
+  }
+
+  const tokens = normalizeForRules(value).split(/\s+/u).filter(Boolean);
+
+  if (tokens.length === 0 || (tokens[0]?.length ?? 0) < 2) {
+    return false;
+  }
+
+  if (tokens.some((token) => TITLE_WORDS.has(token))) {
+    return false;
+  }
+
+  return tokens.length === 1 ? true : isLikelyPersonName(value);
+}
+
+const NAME_TOKEN = "[A-ZÁÉÍÓÚÜÑ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ'-]+";
+const NAME_PATTERN = `${NAME_TOKEN}(?:(?:[ \\t\\r\\n]+(?:de|del|la|las|los|van|von))*[ \\t\\r\\n]+${NAME_TOKEN}){1,4}`;
+const NAME_LIST_SEPARATOR = '[ \\t\\r\\n]*(?:,[ \\t\\r\\n]*(?:y[ \\t\\r\\n]+)?|y[ \\t\\r\\n]+)';
+
+/**
+ * "Con la intervencion de los senores vocales Hernando Montoya Alberti, Camilo Nicanor
+ * Carrillo Gomez, ... y Gianmarco Paz Mendoza." A list of full names after a plural title,
+ * separated by commas and "y", may wrap across lines.
+ */
+function detectNameLists(text: string, options: DetectionEngineOptions): DetectionResult[] {
+  if (!isEntityEnabled('person_name', options)) {
+    return [];
+  }
+
+  const replacement = effectiveReplacement('person_name', 'redact', options);
+  const trigger =
+    /\b(?:se[ñn]ores\s+(?:vocales|magistrados|jueces|miembros|integrantes)|vocales|magistrados|jueces)[:\s]+/giu;
+  const found: DetectionResult[] = [];
+  let triggerMatch: RegExpExecArray | null;
+
+  while ((triggerMatch = trigger.exec(text)) !== null) {
+    let position = triggerMatch.index + triggerMatch[0].length;
+
+    for (let count = 0; count < 12; count += 1) {
+      const namePattern = new RegExp(NAME_PATTERN, 'uy');
+
+      namePattern.lastIndex = position;
+
+      const nameMatch = namePattern.exec(text);
+
+      if (!nameMatch || !isLikelyPersonName(nameMatch[0])) {
+        break;
+      }
+
+      const rawValue = nameMatch[0];
+      const startOffset = nameMatch.index;
+      const endOffset = startOffset + rawValue.length;
+      const contextWindow = text.slice(Math.max(0, startOffset - 24), endOffset + 24);
+
+      found.push({
+        category: 'personal_data',
+        confidence: 0.82,
+        contextWindowHash: hashValue(contextWindow, options.hashSecret),
+        endOffset,
+        entityType: 'person_name',
+        previewMasked: maskPreview(rawValue, replacement, 'person_name'),
+        rawValueHash: hashValue(canonicalNameForHash(rawValue), options.hashSecret),
+        replacementType: replacement,
+        ruleId: 'name-list-after-title-v1',
+        startOffset,
+      });
+
+      const separator = new RegExp(NAME_LIST_SEPARATOR, 'uy');
+
+      separator.lastIndex = endOffset;
+
+      const separatorMatch = separator.exec(text);
+
+      if (!separatorMatch) {
+        break;
+      }
+
+      position = endOffset + separatorMatch[0].length;
+    }
+  }
+
+  return found;
 }
 
 function startsUppercaseOrDigit(token: string): boolean {
@@ -856,7 +1014,13 @@ function resolveOverlaps(detections: DetectionResult[]): DetectionResult[] {
 
     const existing = accepted[overlapIndex];
 
-    if (existing && protectionScore(detection) > protectionScore(existing)) {
+    // On equal protection keep the wider detection: it leaves less of the value visible.
+    if (
+      existing &&
+      (protectionScore(detection) > protectionScore(existing) ||
+        (protectionScore(detection) === protectionScore(existing) &&
+          detection.endOffset - detection.startOffset > existing.endOffset - existing.startOffset))
+    ) {
       accepted[overlapIndex] = detection;
     }
   }

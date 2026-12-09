@@ -200,3 +200,44 @@ describe('lowercase words are never names', () => {
     expect(found('la entidad financiera rechazo su pedido')).toEqual([]);
   });
 });
+
+describe('honorific surnames and name lists', () => {
+  function found(text: string): string[] {
+    return detectSensitiveEntities(text).detections.map((detection) =>
+      text.slice(detection.startOffset, detection.endOffset),
+    );
+  }
+
+  it('detects a lone surname after an honorific, with or without accents', () => {
+    expect(found('presentado por el señor Oré el 1 de agosto de 2023')).toEqual(['Oré']);
+    expect(found('indicar que el senor Ore narro en su denuncia')).toEqual(['Ore']);
+  });
+
+  it('does not take titles or lowercase words after an honorific for a name', () => {
+    expect(
+      found('El señor Presidente indicó; el señor juez resolvió; los señores vocales.'),
+    ).toEqual([]);
+  });
+
+  it('detects every name of a list of vocales, even wrapped across lines', () => {
+    const text =
+      'Con la intervención de los señores vocales Hernando Montoya Alberti, Camilo\n' +
+      'Nicanor Carrillo Gómez, Julio Baltazar Durand Carrión, Claudia Antoinette\n' +
+      'Mansen Arrieta y Gianmarco Paz Mendoza.';
+    const names = found(text).map((value) => value.replace(/\s+/gu, ' '));
+
+    expect(names).toEqual([
+      'Hernando Montoya Alberti',
+      'Camilo Nicanor Carrillo Gómez',
+      'Julio Baltazar Durand Carrión',
+      'Claudia Antoinette Mansen Arrieta',
+      'Gianmarco Paz Mendoza',
+    ]);
+  });
+
+  it('does not treat a plain mention of vocales as a list of names', () => {
+    expect(found('Los vocales de la Sala resolvieron. Los jueces Superiores deliberaron.')).toEqual(
+      [],
+    );
+  });
+});
