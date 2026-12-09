@@ -310,7 +310,7 @@ const regexRules: DetectorRule[] = [
     confidence: 0.74,
     entityType: 'person_name',
     pattern:
-      /\b(?:sr\.?|sra\.?|señor|señora|nombre|nombres|apellidos?)[:\s]+([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:[ \t]+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,4})\b/giu,
+      /\b(?:sr\.?|sra\.?|se[ñn]or(?:a)?|nombre|nombres|apellidos?)[:\s]+([A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+(?:[ \t]+[A-ZÁÉÍÓÚÜÑ][A-ZÁÉÍÓÚÜÑa-záéíóúüñ'-]+){1,4})\b/giu,
     replacementType: 'redact',
     ruleId: 'person-name-context-v1',
     transformMatch: (match) => trimNameTail(match[1] ?? match[0]),
@@ -558,12 +558,40 @@ function trimNameTail(value: string): string {
 
     const lastToken = trimmed.slice(lastSpace + 1);
 
-    if (!NAME_TAIL_LABELS.has(foldForMatching(lastToken))) {
+    // Context rules run case-insensitively, so lowercase words can ride along after a real
+    // name ("Javier Vidal Olcese en un"): a proper name never ends in a lowercase word.
+    if (!NAME_TAIL_LABELS.has(foldForMatching(lastToken)) && startsUppercaseOrDigit(lastToken)) {
       return trimmed;
     }
 
     trimmed = trimmed.slice(0, lastSpace).trimEnd();
   }
+}
+
+function startsUppercaseOrDigit(token: string): boolean {
+  const first = [...token][0] ?? '';
+
+  return /\d/u.test(first) || (first !== first.toLowerCase() && first === first.toUpperCase());
+}
+
+/**
+ * Names and organization names are written with capitals. The case-insensitive context
+ * rules otherwise accept ordinary lowercase words ("denunciante podra comunicarlo").
+ * Lowercase particles inside a name ("de", "del", "la") are fine.
+ */
+function hasProperNameCapitalization(value: string): boolean {
+  const tokens = value.split(/[\s,]+/u).filter((token) => token.length > 0);
+
+  return (
+    tokens.length > 0 &&
+    startsUppercaseOrDigit(tokens[0] ?? '') &&
+    tokens.every(
+      (token) =>
+        startsUppercaseOrDigit(token) ||
+        /^[&.'-]/u.test(token) ||
+        isNameParticle(token.toUpperCase()),
+    )
+  );
 }
 
 /** Same person, same hash: ignore case, accents and spacing. */
@@ -600,7 +628,11 @@ function detectNameCoreferences(
     return [];
   }
 
-  const names = known.filter((detection) => detection.entityType === 'person_name');
+  const names = known.filter(
+    (detection) =>
+      detection.entityType === 'person_name' &&
+      hasProperNameCapitalization(text.slice(detection.startOffset, detection.endOffset)),
+  );
 
   if (names.length === 0) {
     return [];
@@ -704,6 +736,11 @@ function collectVariantMatches(input: {
         foldForMatching(input.text.slice(Math.max(0, startOffset - 16), startOffset)),
       )
     ) {
+      continue;
+    }
+
+    // Only capitalized occurrences are names: never "otro lado" because a name once ended in it.
+    if (!hasProperNameCapitalization(input.text.slice(startOffset, endOffset))) {
       continue;
     }
 
@@ -973,7 +1010,7 @@ function isLikelyBankAccount(value: string): boolean {
 }
 
 function isLikelyPersonName(value: string): boolean {
-  if (/\d/u.test(value)) {
+  if (/\d/u.test(value) || !hasProperNameCapitalization(value)) {
     return false;
   }
 
@@ -1288,6 +1325,10 @@ function lineHasPeruLegalEntitySuffix(text: string, offset: number): boolean {
 }
 
 function isLikelyOrganization(value: string): boolean {
+  if (!hasProperNameCapitalization(value)) {
+    return false;
+  }
+
   const normalized = normalizeForRules(value);
 
   if (hasPeruLegalEntitySuffix(normalized)) {

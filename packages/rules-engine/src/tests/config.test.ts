@@ -160,3 +160,43 @@ describe('pseudonym schemes', () => {
     expect(pseudonymsFor(second, 'sequential')).toEqual(['PERSON_NAME_001', 'PERSON_NAME_002']);
   });
 });
+
+describe('lowercase words are never names', () => {
+  function found(text: string): string[] {
+    return detectSensitiveEntities(text).detections.map((detection) =>
+      text.slice(detection.startOffset, detection.endOffset),
+    );
+  }
+
+  it('does not take ordinary words after a party keyword for a name', () => {
+    expect(
+      found('la parte denunciante podra comunicarlo a la Comision, y el denunciado era inusual.'),
+    ).toEqual([]);
+  });
+
+  it('does not let trailing lowercase words ride along with a real name', () => {
+    expect(found('a favor del senor Javier Vidal Olcese en un plazo no mayor de 15 dias')).toEqual([
+      'Javier Vidal Olcese',
+    ]);
+  });
+
+  it('does not spread a name to the phrases it once swallowed', () => {
+    const text = [
+      'a favor del senor Javier Vidal Olcese en un plazo no mayor de 15 dias.',
+      'El Banco, en un plazo de 15 dias, por otro lado, en su contra, por ejemplo.',
+      'El senor Vidal declaro.',
+    ].join('\n');
+    const result = found(text);
+
+    expect(result).toContain('Javier Vidal Olcese');
+    expect(result).toContain('Vidal');
+    expect(result).not.toContain('en un');
+    expect(result).not.toContain('otro lado');
+    expect(result).not.toContain('en su');
+    expect(result).not.toContain('por ejemplo');
+  });
+
+  it('does not flag lowercase words after an organization keyword', () => {
+    expect(found('la entidad financiera rechazo su pedido')).toEqual([]);
+  });
+});
